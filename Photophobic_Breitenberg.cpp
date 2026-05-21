@@ -4,11 +4,11 @@
 #include <vector>
 
 // ==========================================
-// 1. HARDWARE INTERFACES (HAL)
+// 1. DATA STRUCTURES & HARDWARE INTERFACES
 // ==========================================
 
 struct LightReadings {
-    double left_percentage;  // 0.0 (dark) to 1.0 (blinding light)
+    double left_percentage;  // 0.0 (total darkness) to 1.0 (blinding light)
     double right_percentage;
 };
 
@@ -16,6 +16,12 @@ class ILightSensor {
 public:
     virtual ~ILightSensor() = default;
     virtual LightReadings ReadLightLevels() = 0;
+};
+
+class IDistanceSensor {
+public:
+    virtual ~IDistanceSensor() = default;
+    virtual double ReadDistanceCm() = 0; // Returns physical distance to closest wall
 };
 
 class IMotorDriver {
@@ -27,25 +33,37 @@ public:
 };
 
 // ==========================================
-// 2. THE CONTROLLER (Pure Math / Logic)
+// 2. THE BEHAVIOR CONTROLLER (The Brain)
 // ==========================================
 
-class PhotophobicController {
+class BehaviorController {
 private:
     double base_speed_;
-    double sensitivity_;
+    double light_sensitivity_;
+    double safety_threshold_cm_;
 
 public:
-    PhotophobicController(double base_speed = 0.3, double sensitivity = 0.5)
-        : base_speed_(base_speed), sensitivity_(sensitivity) {}
+    BehaviorController(double base_speed = 0.2, double sensitivity = 0.6, double safety_threshold_cm = 20.0)
+        : base_speed_(base_speed), light_sensitivity_(sensitivity), safety_threshold_cm_(safety_threshold_cm) {}
 
-    // Braitenberg Vehicle Type 2a Cross-wiring Calculation
-    std::pair<double, double> ComputeMotorOutputs(const LightReadings& readings) const {
-        // Bright light on left excites left wheel, pushing it away to the right
-        double left_output  = base_speed_ + (readings.left_percentage * sensitivity_);
-        double right_output = base_speed_ + (readings.right_percentage * sensitivity_);
+    // Coordinates sensor data and evaluates priority layers
+    std::pair<double, double> CoordinateBehaviors(const LightReadings& light, double distance_cm) const {
+        
+        // --- PRIORITY 1: CRITICAL SAFETY OVERRIDE ---
+        // If we are about to hit a wall, ignore the light entirely and spin away.
+        if (distance_cm < safety_threshold_cm_) {
+            std::cout << "  [Brain]: ! OBSTACLE DETECTED (" << distance_cm << "cm) -> Executing Emergency Pivot!" << std::endl;
+            return {-0.4, 0.4}; // Pivot sharply in place (Left back, Right forward)
+        }
 
-        // Clamp outputs strictly between safety bounds [-1.0, 1.0]
+        // --- PRIORITY 2: NEGATIVE PHOTOTAXIS (True Braitenberg 2a Cross-wiring) ---
+        // Right sensor feeds Left motor; Left sensor feeds Right motor.
+        // Example: Bright light on the LEFT triggers the RIGHT motor to speed up,
+        // swinging the nose of the robot safely away to the RIGHT.
+        double left_output  = base_speed_ + (light.right_percentage * light_sensitivity_);
+        double right_output = base_speed_ + (light.left_percentage * light_sensitivity_);
+
+        // Clamp outputs strictly between motor performance bounds [-1.0, 1.0]
         left_output  = std::clamp(left_output, -1.0, 1.0);
         right_output = std::clamp(right_output, -1.0, 1.0);
 
@@ -59,85 +77,101 @@ public:
 
 class Robot {
 private:
-    std::unique_ptr<ILightSensor> sensor_hardware_;
+    std::unique_ptr<ILightSensor> light_hardware_;
+    std::unique_ptr<IDistanceSensor> distance_hardware_;
     std::unique_ptr<IMotorDriver> motor_hardware_;
-    PhotophobicController controller_;
+    BehaviorController brain_;
 
 public:
-    // Dependency Injection via constructor
-    Robot(std::unique_ptr<ILightSensor> sensor, 
+    // Dependencies are cleanly injected from the outside
+    Robot(std::unique_ptr<ILightSensor> light,
+          std::unique_ptr<IDistanceSensor> distance,
           std::unique_ptr<IMotorDriver> motors, 
-          PhotophobicController controller)
-        : sensor_hardware_(std::move(sensor)), 
+          BehaviorController brain)
+        : light_hardware_(std::move(light)), 
+          distance_hardware_(std::move(distance)),
           motor_hardware_(std::move(motors)), 
-          controller_(controller) {}
+          brain_(brain) {}
 
+    // Executes a single cycle of the control loop
     void Update() {
-        // Step 1: Gather raw perceptions
-        LightReadings readings = sensor_hardware_->ReadLightLevels();
+        // 1. Perception
+        LightReadings light = light_hardware_->ReadLightLevels();
+        double distance     = distance_hardware_->ReadDistanceCm();
 
-        // Step 2: Feed perceptions into the brain to generate targets
-        auto [left_speed, right_speed] = controller_.ComputeMotorOutputs(readings);
+        // 2. Processing
+        auto [left_speed, right_speed] = brain_.CoordinateBehaviors(light, distance);
 
-        // Step 3: Actuate physical hardware
+        // 3. Actuation
         motor_hardware_->SetSpeeds(left_speed, right_speed);
     }
 
     void Shutdown() {
         motor_hardware_->Stop();
-        std::cout << "[Robot System]: Shutdown complete." << std::endl;
+        std::cout << "[Robot Framework]: Safe shutdown finalized." << std::endl;
     }
 };
 
 // ==========================================
-// 4. CONCRETE HARDWARE IMPLEMENTATIONS
+// 4. MOCK HARDWARE FOR LOCAL PC TESTING
 // ==========================================
-// For this example, we mock the hardware so it compiles and runs on a standard PC.
-// On a real robot, these would read I2C/SPI pins or communicate with microcontrollers.
 
-class MockHardwareSensor : public ILightSensor {
+class MockLightSensor : public ILightSensor {
 public:
-    LightReadings ReadLightLevels() override {
-        // Simulating a strong light source creeping in from the left side
-        return LightReadings{ 0.85, 0.20 }; 
+    // Simulates a constant bright light coming from the left side
+    LightReadings ReadLightLevels() override { 
+        return LightReadings{ 0.90, 0.15 }; 
     }
 };
 
-class MockHardwareMotors : public IMotorDriver {
+class MockUltrasonicSensor : public IDistanceSensor {
+private:
+    double current_simulated_distance_ = 45.0;
 public:
-    void SetSpeeds(double left_speed, double right_speed) override {
-        std::cout << "[Hardware Motors] Executing PWM Command -> Left: " 
-                  << left_speed << " | Right: " << right_speed << std::endl;
+    // Simulates the robot drifting closer to an obstacle over time
+    double ReadDistanceCm() override {
+        current_simulated_distance_ -= 10.0;
+        return current_simulated_distance_;
     }
-    void Stop() override {
-        std::cout << "[Hardware Motors] Direct braking initiated. Velocity: 0" << std::endl;
+};
+
+class MockMotors : public IMotorDriver {
+public:
+    void SetSpeeds(double left, double right) override {
+        std::cout << "  [Motors Execution]: Applied Speed -> Left: " << left << " | Right: " << right << std::endl;
+    }
+    void Stop() override { 
+        std::cout << "  [Motors Execution]: Hard brake applied." << std::endl; 
     }
 };
 
 // ==========================================
-// 5. EXECUTION ENTRY POINT
+// 5. MAIN EXECUTION FRAMEWORK
 // ==========================================
 
 int main() {
-    std::cout << "Initializing Autonomous Navigation Framework..." << std::endl;
+    std::cout << "Initializing Autonomous Vehicle Architecture..." << std::endl;
 
-    // Instantiate concrete hardware wrappers
-    auto sensor = std::make_unique<MockHardwareSensor>();
-    auto motors = std::make_unique<MockHardwareMotors>();
+    // Instantiate concrete mock hardware components
+    auto light_hardware    = std::make_unique<MockLightSensor>();
+    auto distance_hardware = std::make_unique<MockUltrasonicSensor>();
+    auto motor_hardware    = std::make_unique<MockMotors>();
     
-    // Configure behavior settings 
-    PhotophobicController brain(0.2, 0.6); // Base cruise speed, turning sensitivity
+    // Configure behavior settings: (Base Speed, Light Tuning Sensitivity, Safety Distance)
+    BehaviorController brain(0.2, 0.7, 20.0); 
+    
+    // Construct the robot entity
+    Robot robot(std::move(light_hardware), std::move(distance_hardware), std::move(motor_hardware), brain);
 
-    // Build the master robot agent
-    Robot my_robot(std::move(sensor), std::move(motors), brain);
+    std::cout << "\nEntering main processing stream..." << std::endl;
 
-    // Simulate an execution execution loop (In real application, this runs infinitely)
-    std::cout << "\nEntering autonomous navigation loop..." << std::endl;
-    for (int tick = 0; tick < 3; ++tick) {
-        my_robot.Update();
+    // Run the cycle 4 times to watch the behavior change dynamically
+    for (int tick = 1; tick <= 4; ++tick) {
+        std::cout << "\n--- Control Loop Tick [" << tick << "] ---" << std::endl;
+        robot.Update();
     }
 
-    std::cout << "\nGoal reached or obstacle encountered." << std::endl;
-    my_robot.Shutdown();
+    std::cout << "\nMission runtime limit reached." << std::endl;
+    robot.Shutdown();
     return 0;
 }
